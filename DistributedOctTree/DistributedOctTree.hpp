@@ -88,6 +88,20 @@ public:
     template<typename U>
     std::vector<std::pair<typename T::coord_type, typename T::coord_type>> getClosestFurthestPointsByRanks(const U &point) const;
 
+    // Restricted form of getClosestFurthestPointsByRanks: entry `owner` of that vector, bit for bit, evaluated over
+    // the leaves that carry `owner` only. Minimum and maximum over the same leaves do not depend on the order, and
+    // both functions evaluate a leaf with leafDistances. The per-owner leaf index is built at the first call (or by
+    // buildOwnerLeafIndex) and kept for the life of this tree, which never changes after construction; no MPI.
+    template<typename U>
+    std::pair<typename T::coord_type, typename T::coord_type> getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
+
+    inline bool hasOwnerLeafIndex() const{return this->ownerLeavesBuilt;};
+
+    void buildOwnerLeafIndex() const;
+
+    // Leaves visited by getClosestFurthestPointsByRanks (valid after buildOwnerLeafIndex).
+    inline size_t getIndexedLeafCount() const{return this->indexedLeafCount;};
+
     #ifdef DEBUG_MODE
     inline bool validate() const{if(this->octTree != nullptr) return this->validateHelper(this->octTree->getRoot()); return true;};
     #endif // DEBUG_MODE
@@ -100,6 +114,17 @@ private:
     int rank, size;
     bool detailedNodeInfo; // whether or not to save detailed info on the leaf nodes
     size_t treeSize;
+
+    // Per-owner leaf index of getClosestFurthestPointOfRank: ownerLeaves[r] lists the leaves whose owners include r,
+    // in the order getClosestFurthestPointsByRanks visits them. Built lazily, at most once.
+    mutable std::vector<std::vector<const DistributedOctTreeNode*>> ownerLeaves;
+    mutable bool ownerLeavesBuilt = false;
+    mutable size_t indexedLeafCount = 0;
+
+    // Squared distances from `point` to the closest and furthest points of a leaf's box. Never inlined, so the dense
+    // and restricted lookups run the same machine code for a leaf and cannot round differently.
+    template<typename U>
+    static void leafDistances(const DistributedOctTreeNode *node, const U &point, typename T::coord_type &closestDist, typename T::coord_type &furthestDist) __attribute__((noinline));
 
     void buildTreeHelper(DistributedOctTreeNode *newNode, const typename OctTree<T>::OctTreeNode *node, std::vector<direction_t> &directionsInMyTree);
 
@@ -479,7 +504,6 @@ std::vector<std::pair<typename T::coord_type, typename T::coord_type>> Distribut
         nodes.push_back(this->octTree->getRoot());
     }
 
-    T closestPoint, furthestPoint;
     while(!nodes.empty())
     {
         const DistributedOctTreeNode *node = nodes.back();
@@ -497,24 +521,8 @@ std::vector<std::pair<typename T::coord_type, typename T::coord_type>> Distribut
             continue;
         }
         // node is a value node
-        closestPoint = node->boundingBox.closestPoint(point);
-        furthestPoint = node->boundingBox.furthestPoint(point);
         typename T::coord_type closestDist = 0, furthestDist = 0;
-        #ifdef USE_VCL_VECTORIZATION
-            Vec8d diff(closestPoint[0] - point[0], closestPoint[1] - point[1], closestPoint[2] - point[2],
-                        furthestPoint[0] - point[0], furthestPoint[1] - point[1], furthestPoint[2] - point[2],
-                        0, 0);
-            Vec8d dist = diff * diff;
-            closestDist = dist[0] + dist[1] + dist[2];
-            furthestDist = dist[3] + dist[4] + dist[5];
-        #else // USE_VCL_VECTORIZATION
-            closestDist += (closestPoint[0] - point[0]) * (closestPoint[0] - point[0]);
-            furthestDist += (furthestPoint[0] - point[0]) * (furthestPoint[0] - point[0]);
-            closestDist += (closestPoint[1] - point[1]) * (closestPoint[1] - point[1]);
-            furthestDist += (furthestPoint[1] - point[1]) * (furthestPoint[1] - point[1]);
-            closestDist += (closestPoint[2] - point[2]) * (closestPoint[2] - point[2]);
-            furthestDist += (furthestPoint[2] - point[2]) * (furthestPoint[2] - point[2]);
-        #endif // USE_VCL_VECTORIZATION
+        DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(node, point, closestDist, furthestDist);
         size_t numOwners = node->value.owners.size();
 
         for(size_t i = 0; i < numOwners; i++)
@@ -531,6 +539,108 @@ std::vector<std::pair<typename T::coord_type, typename T::coord_type>> Distribut
         }
     }
     return distances;
+}
+
+template<typename T, int max_ranks_per_leaf>
+template<typename U>
+void DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(const DistributedOctTreeNode *node, const U &point, typename T::coord_type &closestDist, typename T::coord_type &furthestDist)
+{
+    T closestPoint, furthestPoint;
+    closestPoint = node->boundingBox.closestPoint(point);
+    furthestPoint = node->boundingBox.furthestPoint(point);
+    closestDist = 0;
+    furthestDist = 0;
+    #ifdef USE_VCL_VECTORIZATION
+        Vec8d diff(closestPoint[0] - point[0], closestPoint[1] - point[1], closestPoint[2] - point[2],
+                    furthestPoint[0] - point[0], furthestPoint[1] - point[1], furthestPoint[2] - point[2],
+                    0, 0);
+        Vec8d dist = diff * diff;
+        closestDist = dist[0] + dist[1] + dist[2];
+        furthestDist = dist[3] + dist[4] + dist[5];
+    #else // USE_VCL_VECTORIZATION
+        closestDist += (closestPoint[0] - point[0]) * (closestPoint[0] - point[0]);
+        furthestDist += (furthestPoint[0] - point[0]) * (furthestPoint[0] - point[0]);
+        closestDist += (closestPoint[1] - point[1]) * (closestPoint[1] - point[1]);
+        furthestDist += (furthestPoint[1] - point[1]) * (furthestPoint[1] - point[1]);
+        closestDist += (closestPoint[2] - point[2]) * (closestPoint[2] - point[2]);
+        furthestDist += (furthestPoint[2] - point[2]) * (furthestPoint[2] - point[2]);
+    #endif // USE_VCL_VECTORIZATION
+}
+
+template<typename T, int max_ranks_per_leaf>
+void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
+{
+    if(this->ownerLeavesBuilt)
+    {
+        return;
+    }
+    // The traversal of getClosestFurthestPointsByRanks, so each owner lists exactly the leaves the dense scan
+    // charges to it.
+    std::vector<std::vector<const DistributedOctTreeNode*>> index(this->size);
+    size_t leafCount = 0;
+    std::vector<const DistributedOctTreeNode*> nodes;
+    nodes.reserve(this->getDepth() * CHILDREN);
+    if(this->octTree->getRoot() != nullptr)
+    {
+        nodes.push_back(this->octTree->getRoot());
+    }
+    while(!nodes.empty())
+    {
+        const DistributedOctTreeNode *node = nodes.back();
+        nodes.pop_back();
+
+        if(!node->isLeaf)
+        {
+            for(int i = 0; i < CHILDREN; i++)
+            {
+                if(node->children[i] != nullptr)
+                {
+                    nodes.push_back(node->children[i]);
+                }
+            }
+            continue;
+        }
+        ++leafCount;
+        size_t numOwners = node->value.owners.size();
+        for(size_t i = 0; i < numOwners; i++)
+        {
+            index[node->value.owners[i]].push_back(node);
+        }
+    }
+    this->ownerLeaves = std::move(index);
+    this->indexedLeafCount = leafCount;
+    this->ownerLeavesBuilt = true;
+}
+
+template<typename T, int max_ranks_per_leaf>
+template<typename U>
+std::pair<typename T::coord_type, typename T::coord_type> DistributedOctTree<T, max_ranks_per_leaf>::getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const
+{
+    const typename T::coord_type &maxVal = std::numeric_limits<typename T::coord_type>::max();
+    const typename T::coord_type &minVal = std::numeric_limits<typename T::coord_type>::lowest();
+    std::pair<typename T::coord_type, typename T::coord_type> result(maxVal, minVal);
+    this->buildOwnerLeafIndex();
+    if(owner < 0 || owner >= this->size)
+    {
+        throw std::out_of_range("DistributedOctTree::getClosestFurthestPointOfRank: owner outside the communicator");
+    }
+    const std::vector<const DistributedOctTreeNode*> &leaves = this->ownerLeaves[owner];
+    leavesEvaluated += leaves.size();
+    for(const DistributedOctTreeNode *node : leaves)
+    {
+        typename T::coord_type closestDist = 0, furthestDist = 0;
+        DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(node, point, closestDist, furthestDist);
+        // The comparisons of getClosestFurthestPointsByRanks.
+        if(result.first > closestDist)
+        {
+            result.first = closestDist;
+        }
+        if(result.second < furthestDist)
+        {
+            result.second = furthestDist;
+        }
+    }
+    return result;
 }
 
 

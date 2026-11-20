@@ -11,6 +11,8 @@
 #include <queue>
 #include <algorithm>
 #include <new>
+#include <cstdio>
+#include <cstdlib>
 
 #ifdef DEBUG_MODE
 #include <iostream>
@@ -27,6 +29,36 @@
 
 typedef size_t octnode_id_t;
 typedef char direction_t;
+
+// RICH_OCTTREE_HEIGHT_EARLY_EXIT selects how heights are propagated after a node is added: 0 (default) walks every
+// ancestor up to the root, 1 stops at the first ancestor whose height does not change, 2 runs the full walk and aborts
+// if the early exit would have left any height or depth different. Read once per process. The tree, its node ids and
+// node order are the same in every mode, so ranks need not agree on it and no collective depends on it. The slot is
+// written only by the single-process benchmark (docs/fixes/individual-timesteps-phase0-2026-11-18/octtree_bench.cpp),
+// which compares the modes in one process.
+inline int &OctTreeHeightEarlyExitModeSlot()
+{
+    static int Mode = []() -> int {
+        const char *const Text = std::getenv("RICH_OCTTREE_HEIGHT_EARLY_EXIT");
+        if(Text == nullptr || Text[0] == '\0')
+        {
+            return 0;
+        }
+        if(Text[0] >= '0' && Text[0] <= '2' && Text[1] == '\0')
+        {
+            return Text[0] - '0';
+        }
+        std::fprintf(stderr, "RICH_OCTTREE_HEIGHT_EARLY_EXIT must be 0, 1 or 2 (got \"%s\")\n", Text);
+        std::fflush(stderr);
+        std::abort();
+    }();
+    return Mode;
+}
+
+inline int OctTreeHeightEarlyExitMode()
+{
+    return OctTreeHeightEarlyExitModeSlot();
+}
 
 template<typename T>
 class OctTree
@@ -189,6 +221,12 @@ public:
     protected:
         void fixHeightsRecursively();
         void splitNode();
+
+    private:
+        // The three walks fixHeightsRecursively selects from (RICH_OCTTREE_HEIGHT_EARLY_EXIT 0, 1, 2).
+        void FixHeightsFullWalk();
+        void FixHeightsEarlyExit();
+        void FixHeightsVerified();
     };
 
 protected:
@@ -529,6 +567,26 @@ const typename OctTree<T>::OctTreeNode *OctTree<T>::findNodeContainingBoundingBo
 template<typename T>
 void OctTree<T>::OctTreeNode::fixHeightsRecursively()
 {
+    const int Mode = OctTreeHeightEarlyExitMode();
+    if(Mode == 0)
+    {
+        this->FixHeightsFullWalk();
+    }
+    else if(Mode == 1)
+    {
+        this->FixHeightsEarlyExit();
+    }
+    else
+    {
+        this->FixHeightsVerified();
+    }
+}
+
+// Raises every ancestor's height to at least its child's plus one, up to the root, then sets the depth of every node
+// on the path from the root down.
+template<typename T>
+void OctTree<T>::OctTreeNode::FixHeightsFullWalk()
+{
     if(this->isLeaf)
     {
         this->height = 0;
@@ -536,9 +594,91 @@ void OctTree<T>::OctTreeNode::fixHeightsRecursively()
     if(this->parent != nullptr)
     {
         this->parent->height = std::max<int>(this->parent->height, this->height + 1);
-        this->parent->fixHeightsRecursively();
+        this->parent->FixHeightsFullWalk();
     }
     this->depth = (this->parent == nullptr)? 0 : this->parent->depth + 1;
+}
+
+// The full walk stopped at the first ancestor whose height already covers its child: above it the full walk changes
+// no height (every height is already at least its child's plus one), and no depth either, because only a leaf is
+// ever reparented (splitNode) and an inner node's depth is fixed when the node is created.
+template<typename T>
+void OctTree<T>::OctTreeNode::FixHeightsEarlyExit()
+{
+    if(this->isLeaf)
+    {
+        this->height = 0;
+    }
+    if(this->parent != nullptr && this->parent->height < this->height + 1)
+    {
+        this->parent->height = this->height + 1;
+        this->parent->FixHeightsEarlyExit();
+    }
+    this->depth = (this->parent == nullptr)? 0 : this->parent->depth + 1;
+}
+
+// Predicts the early-exit result on copies of the path's heights and depths, runs the full walk (its result is kept)
+// and compares node by node. Both walks write only the heights and depths of the nodes on this path, so equal paths
+// mean equal trees (values, boxes and leaf flags are never written by either walk).
+template<typename T>
+void OctTree<T>::OctTreeNode::FixHeightsVerified()
+{
+    thread_local std::vector<OctTreeNode*> Path;
+    thread_local std::vector<int> Heights;
+    thread_local std::vector<int> Depths;
+    Path.clear();
+    Heights.clear();
+    Depths.clear();
+    for(OctTreeNode *Node = this; Node != nullptr; Node = Node->parent)
+    {
+        Path.push_back(Node);
+        Heights.push_back(Node->height);
+        Depths.push_back(Node->depth);
+    }
+    const size_t Count = Path.size();
+    size_t Stop = Count; // first path index the early exit does not visit; Count when it reaches the root
+    for(size_t Index = 0; Index < Count; ++Index)
+    {
+        if(Path[Index]->isLeaf)
+        {
+            Heights[Index] = 0;
+        }
+        if(Index + 1 == Count)
+        {
+            break;
+        }
+        if(Heights[Index + 1] >= Heights[Index] + 1)
+        {
+            Stop = Index + 1;
+            break;
+        }
+        Heights[Index + 1] = Heights[Index] + 1;
+    }
+    for(size_t Index = Stop; Index-- > 0;)
+    {
+        Depths[Index] = (Index + 1 == Count) ? 0 : Depths[Index + 1] + 1;
+    }
+
+    this->FixHeightsFullWalk();
+
+    for(size_t Index = 0; Index < Count; ++Index)
+    {
+        const OctTreeNode *Node = Path[Index];
+        if(Node->height == Heights[Index] && Node->depth == Depths[Index])
+        {
+            continue;
+        }
+        const auto &LL = Node->boundingBox.getLL();
+        const auto &UR = Node->boundingBox.getUR();
+        std::fprintf(stderr, "RICH_OCTTREE_HEIGHT_EARLY_EXIT=2 mismatch: path_index=%zu path_length=%zu stop_index=%zu "
+            "leaf=%d box_ll=%.17g,%.17g,%.17g box_ur=%.17g,%.17g,%.17g height_full=%d height_early=%d depth_full=%d "
+            "depth_early=%d\n", Index, Count, Stop, Node->isLeaf ? 1 : 0, static_cast<double>(LL[0]),
+            static_cast<double>(LL[1]), static_cast<double>(LL[2]), static_cast<double>(UR[0]),
+            static_cast<double>(UR[1]), static_cast<double>(UR[2]), Node->height, Heights[Index], Node->depth,
+            Depths[Index]);
+        std::fflush(stderr);
+        std::abort();
+    }
 }
 
 template<typename T>
