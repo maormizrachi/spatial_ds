@@ -3,7 +3,6 @@
 
 #include <cassert>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -42,37 +41,13 @@ public:
     using DistributedOctTreeNode = DistributedOctNode<T, max_ranks_per_leaf, MAX_DIRECTIONS_SIZE>;
 
 public:
-    DistributedOctTree(const OctTree<T> *tree, bool detailedNodeInfo = false, const MPI_Comm &comm = MPI_COMM_WORLD, int flatRoutingMode = 0);
+    DistributedOctTree(const OctTree<T> *tree, bool detailedNodeInfo = false, const MPI_Comm &comm = MPI_COMM_WORLD);
 
     // Direct-partition constructor: builds the exact same DistributedOctTree directly from local points without
     // allocating a full local OctTree<T> when detailedNodeInfo is false.
-    DistributedOctTree(const T &ll, const T &ur, const std::vector<T> &points, bool detailedNodeInfo = false, const MPI_Comm &comm = MPI_COMM_WORLD, int flatRoutingMode = 1);
+    DistributedOctTree(const T &ll, const T &ur, const std::vector<T> &points, bool detailedNodeInfo = false, const MPI_Comm &comm = MPI_COMM_WORLD);
 
     ~DistributedOctTree(){delete this->octTree;};
-
-    inline void SetFlatRoutingMode(int Mode)
-    {
-        if(Mode < 0 || Mode > 2)
-        {
-            throw std::invalid_argument("DistributedOctTree::SetFlatRoutingMode: mode must be 0, 1, or 2");
-        }
-        if(Mode == this->flatRoutingMode_)
-        {
-            return;
-        }
-        this->flatRoutingMode_ = Mode;
-        this->ownerLeavesBuilt = false;
-        this->ownerLeaves.clear();
-        this->ownerLeafBoxesData_.clear();
-        this->ownerLeafBoxesOffsets_.clear();
-        this->indexedLeafCount = 0;
-        if(Mode != 0 && this->octTree != nullptr && this->flatNodes_.empty())
-        {
-            this->buildFlatMirror();
-        }
-    }
-
-    inline int GetFlatRoutingMode() const{return this->flatRoutingMode_;};
 
     #ifdef DEBUG_MODE
     void print() const{this->octTree->print();};
@@ -124,7 +99,7 @@ public:
 
     // Restricted form of getClosestFurthestPointsByRanks: entry `owner` of that vector, bit for bit, evaluated over
     // the leaves that carry `owner` only. Minimum and maximum over the same leaves do not depend on the order, and
-    // both functions evaluate a leaf with leafDistances. The per-owner leaf index is built at the first call (or by
+    // both functions evaluate a leaf with flatLeafDistances. The per-owner leaf index is built at the first call (or by
     // buildOwnerLeafIndex) and kept for the life of this tree, which never changes after construction; no MPI.
     template<typename U>
     std::pair<typename T::coord_type, typename T::coord_type> getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
@@ -148,10 +123,9 @@ private:
     int rank, size;
     bool detailedNodeInfo; // whether or not to save detailed info on the leaf nodes
     size_t treeSize;
-    int flatRoutingMode_ = 0;
 
-    // Flat L2-resident mirror for getIntersectingRanks and getClosestFurthestPointsByRanks (modes 1 and 2).
-    // Built once at construction (or on SetFlatRoutingMode) in BFS order so each node's non-null children are
+    // Flat L2-resident mirror for getIntersectingRanks and getClosestFurthestPointsByRanks.
+    // Built once at construction in BFS order so each node's non-null children are
     // contiguous at [firstChild, firstChild + childCount).
     struct FlatNode
     {
@@ -181,9 +155,7 @@ private:
     std::vector<FlatLeafEntry> flatLeaves_;
     std::vector<int> flatLeafOwners_;
 
-    // Per-owner leaf index of getClosestFurthestPointOfRank: ownerLeaves[r] lists the leaves whose owners include r,
-    // in the order getClosestFurthestPointsByRanks visits them. Built lazily, at most once.
-    mutable std::vector<std::vector<const DistributedOctTreeNode*>> ownerLeaves;
+    // Per-owner leaf index of getClosestFurthestPointOfRank: contiguous flat leaf AABBs per rank. Built lazily, at most once.
     mutable std::vector<FlatLeafBox> ownerLeafBoxesData_;
     mutable std::vector<size_t> ownerLeafBoxesOffsets_;
     mutable bool ownerLeavesBuilt = false;
@@ -191,9 +163,6 @@ private:
 
     // Squared distances from `point` to the closest and furthest points of a leaf's box. Never inlined, so the dense
     // and restricted lookups run the same machine code for a leaf and cannot round differently.
-    template<typename U>
-    static void leafDistances(const DistributedOctTreeNode *node, const U &point, typename T::coord_type &closestDist, typename T::coord_type &furthestDist) __attribute__((noinline));
-
     template<typename U>
     static void flatLeafDistances(const FlatLeafBox &box, const U &point, typename T::coord_type &closestDist, typename T::coord_type &furthestDist) __attribute__((noinline));
 
@@ -223,8 +192,6 @@ private:
         return (distance <= radiusThreshold);
     }
 
-    static int cachedBatchedEnvMode();
-
     void buildTreeHelper(DistributedOctTreeNode *newNode, const typename OctTree<T>::OctTreeNode *node, std::vector<direction_t> &directionsInMyTree);
 
     // Level-synchronous build without detailed node info: the same tree as buildTreeHelper, with one MPI_Allgather
@@ -238,19 +205,6 @@ private:
 
     void buildFlatMirror();
 
-    boost::container::flat_set<int> getIntersectingRanksReference(const Sphere<T> &sphere) const;
-
-    boost::container::flat_set<int> getIntersectingRanksFlat(const Sphere<T> &sphere) const;
-
-    template<typename U>
-    std::vector<std::pair<typename T::coord_type, typename T::coord_type>> getClosestFurthestPointsByRanksReference(const U &point) const;
-
-    template<typename U>
-    std::vector<std::pair<typename T::coord_type, typename T::coord_type>> getClosestFurthestPointsByRanksFlat(const U &point) const;
-
-    // Structure and owners of two trees agree node by node.
-    static bool sameTree(const DistributedOctTreeNode *a, const DistributedOctTreeNode *b);
-
     void buildTree(const OctTree<T> *tree);
 
     #ifdef DEBUG_MODE
@@ -259,55 +213,29 @@ private:
 };
 
 template<typename T, int max_ranks_per_leaf>
-DistributedOctTree<T, max_ranks_per_leaf>::DistributedOctTree(const OctTree<T> *tree, bool detailedNodeInfo, const MPI_Comm &comm, int flatRoutingMode)
-    : comm(comm), detailedNodeInfo(detailedNodeInfo), flatRoutingMode_(flatRoutingMode)
+DistributedOctTree<T, max_ranks_per_leaf>::DistributedOctTree(const OctTree<T> *tree, bool detailedNodeInfo, const MPI_Comm &comm)
+    : comm(comm), detailedNodeInfo(detailedNodeInfo)
 {
-    if(this->flatRoutingMode_ < 0 || this->flatRoutingMode_ > 2)
-    {
-        throw std::invalid_argument("DistributedOctTree: flatRoutingMode must be 0, 1, or 2");
-    }
     MPI_Comm_rank(this->comm, &this->rank);
     MPI_Comm_size(this->comm, &this->size);
     this->buildTree(tree);
-    if(this->flatRoutingMode_ != 0 && this->octTree != nullptr)
+    if(this->octTree != nullptr)
     {
         this->buildFlatMirror();
     }
 }
 
 template<typename T, int max_ranks_per_leaf>
-DistributedOctTree<T, max_ranks_per_leaf>::DistributedOctTree(const T &ll, const T &ur, const std::vector<T> &points, bool detailedNodeInfo, const MPI_Comm &comm, int flatRoutingMode)
-    : comm(comm), detailedNodeInfo(detailedNodeInfo), flatRoutingMode_(flatRoutingMode)
+DistributedOctTree<T, max_ranks_per_leaf>::DistributedOctTree(const T &ll, const T &ur, const std::vector<T> &points, bool detailedNodeInfo, const MPI_Comm &comm)
+    : comm(comm), detailedNodeInfo(detailedNodeInfo)
 {
-    if(this->flatRoutingMode_ < 0 || this->flatRoutingMode_ > 2)
-    {
-        throw std::invalid_argument("DistributedOctTree: flatRoutingMode must be 0, 1, or 2");
-    }
     MPI_Comm_rank(this->comm, &this->rank);
     MPI_Comm_size(this->comm, &this->size);
     this->buildTreeDirect(ll, ur, points);
-    if(this->flatRoutingMode_ != 0 && this->octTree != nullptr)
+    if(this->octTree != nullptr)
     {
         this->buildFlatMirror();
     }
-}
-
-template<typename T, int max_ranks_per_leaf>
-int DistributedOctTree<T, max_ranks_per_leaf>::cachedBatchedEnvMode()
-{
-    static const int CachedMode = []() -> int {
-        const char *const value = std::getenv("RICH_DISTRIBUTED_OCTTREE_BATCHED");
-        if(value == nullptr || value[0] == '\0')
-        {
-            return 1;
-        }
-        if(value[0] >= '0' && value[0] <= '2' && value[1] == '\0')
-        {
-            return value[0] - '0';
-        }
-        return -1;
-    }();
-    return CachedMode;
 }
 
 template<typename T, int max_ranks_per_leaf>
@@ -482,75 +410,17 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildTree(const OctTree<T> *tree
     {
         return;
     }
-    std::vector<direction_t> directions;
-    directions.reserve(MAX_DIRECTIONS_SIZE);
-    // tree->print();
-
-    RankedValue ll, ur;
-
-    // RICH_DISTRIBUTED_OCTTREE_BATCHED: 1 (default) builds level by level, 0 recursively (one collective per internal
-    // node), 2 builds both and fails unless they agree.  Detailed node info always builds recursively (it broadcasts
-    // per leaf).  In mode 0, agreed on this->comm at every construction; in flat-routing modes, the cached process env
-    // value avoids an extra MPI_Allreduce on every rebuild.
-    int mode = 1;
-    if(!this->detailedNodeInfo)
-    {
-        if(this->flatRoutingMode_ != 0)
-        {
-            mode = cachedBatchedEnvMode();
-            if(mode < 0)
-                throw std::invalid_argument("RICH_DISTRIBUTED_OCTTREE_BATCHED must be 0, 1 or 2 on every rank");
-        }
-        else
-        {
-            char const* const value = std::getenv("RICH_DISTRIBUTED_OCTTREE_BATCHED");
-            if(value != nullptr && value[0] != '\0')
-                mode = (value[0] >= '0' && value[0] <= '2' && value[1] == '\0') ? value[0] - '0' : -1;
-            int extrema[2] = {mode, -mode};
-            MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_INT, MPI_MAX, this->comm);
-            if(extrema[0] != -extrema[1] || extrema[0] < 0)
-                throw std::invalid_argument("RICH_DISTRIBUTED_OCTTREE_BATCHED must be 0, 1 or 2 on every rank");
-            mode = extrema[0];
-        }
-    }
-    else
-        mode = 0;
 
     this->octTree = new OctTree<RankedValue>(tree->getLL(), tree->getUR());
     this->treeSize = 0;
-    if(mode == 0)
+    if(this->detailedNodeInfo)
     {
+        std::vector<direction_t> directions;
+        directions.reserve(MAX_DIRECTIONS_SIZE);
         this->buildTreeHelper(this->octTree->getRoot(), tree->getRoot(), directions);
         return;
     }
     this->buildTreeBatched(tree);
-    if(mode == 2)
-    {
-        OctTree<RankedValue> *const batched = this->octTree;
-        size_t const batchedSize = this->treeSize;
-        this->octTree = new OctTree<RankedValue>(tree->getLL(), tree->getUR());
-        this->treeSize = 0;
-        this->buildTreeHelper(this->octTree->getRoot(), tree->getRoot(), directions);
-        bool const same = batchedSize == this->treeSize && sameTree(batched->getRoot(), this->octTree->getRoot());
-        delete this->octTree;
-        this->octTree = batched;
-        if(!same)
-            throw std::logic_error("Batched distributed octree differs from the recursive build");
-    }
-}
-
-template<typename T, int max_ranks_per_leaf>
-bool DistributedOctTree<T, max_ranks_per_leaf>::sameTree(const DistributedOctTreeNode *a, const DistributedOctTreeNode *b)
-{
-    if(a == nullptr || b == nullptr)
-        return a == b;
-    if(a->isLeaf != b->isLeaf || a->value.owners.size() != b->value.owners.size() ||
-       !std::equal(a->value.owners.cbegin(), a->value.owners.cend(), b->value.owners.cbegin()))
-        return false;
-    for(int i = 0; i < CHILDREN; i++)
-        if(!sameTree(a->children[i], b->children[i]))
-            return false;
-    return true;
 }
 
 template<typename T, int max_ranks_per_leaf>
@@ -633,12 +503,7 @@ template<typename T, int max_ranks_per_leaf>
 void DistributedOctTree<T, max_ranks_per_leaf>::buildTreeDirect(const T &ll, const T &ur, const std::vector<T> &points)
 {
     assert(this->octTree == nullptr);
-    const int envMode = this->detailedNodeInfo ? 0 : cachedBatchedEnvMode();
-    if(envMode < 0)
-    {
-        throw std::invalid_argument("RICH_DISTRIBUTED_OCTTREE_BATCHED must be 0, 1 or 2 on every rank");
-    }
-    if(this->detailedNodeInfo || envMode != 1)
+    if(this->detailedNodeInfo)
     {
         OctTree<T> localTree(ll, ur, points);
         this->buildTree(&localTree);
@@ -651,34 +516,6 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildTreeDirect(const T &ll, con
     try
     {
         this->buildTreeBatchedDirect(ll, ur, points);
-
-        if(this->flatRoutingMode_ == 2)
-        {
-            OctTree<T> refLocal(ll, ur, points);
-            OctTree<RankedValue> *const directTree = this->octTree;
-            const size_t directSize = this->treeSize;
-            std::unique_ptr<OctTree<RankedValue>> refGuard(new OctTree<RankedValue>(refLocal.getLL(), refLocal.getUR()));
-            this->octTree = refGuard.get();
-            this->treeSize = 0;
-            try
-            {
-                this->buildTreeBatched(&refLocal);
-            }
-            catch(...)
-            {
-                this->octTree = directTree;
-                this->treeSize = directSize;
-                throw;
-            }
-            const bool same = (directSize == this->treeSize) && sameTree(directTree->getRoot(), this->octTree->getRoot());
-            this->octTree = directTree;
-            this->treeSize = directSize;
-            if(!same)
-            {
-                throw std::runtime_error(
-                    "MADVORO_VERIFY_MISMATCH: DistributedOctTree direct-partition build differs from reference OctTree build");
-            }
-        }
     }
     catch(...)
     {
@@ -1111,22 +948,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
 }
 
 template<typename T, int max_ranks_per_leaf>
-boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIntersectingRanksReference(const Sphere<T> &sphere) const
-{
-    boost::container::flat_set<int> ranks;
-    for(const RankedValue &point : this->octTree->range(Sphere<RankedValue>(sphere.center, sphere.radius)))
-    {
-        size_t numOwners = point.owners.size();
-        for(size_t i = 0; i < numOwners; i++)
-        {
-            ranks.insert(point.owners[i]);
-        }
-    }
-    return ranks;
-}
-
-template<typename T, int max_ranks_per_leaf>
-boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIntersectingRanksFlat(const Sphere<T> &sphere) const
+boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIntersectingRanks(const Sphere<T> &sphere) const
 {
     boost::container::flat_set<int> ranks;
     if(this->flatNodes_.empty() || this->flatMaskWords_ == 0)
@@ -1287,27 +1109,6 @@ boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIn
 }
 
 template<typename T, int max_ranks_per_leaf>
-boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIntersectingRanks(const Sphere<T> &sphere) const
-{
-    if(this->flatRoutingMode_ == 0)
-    {
-        return this->getIntersectingRanksReference(sphere);
-    }
-    boost::container::flat_set<int> flatRanks = this->getIntersectingRanksFlat(sphere);
-    if(this->flatRoutingMode_ == 2)
-    {
-        const boost::container::flat_set<int> refRanks = this->getIntersectingRanksReference(sphere);
-        if(flatRanks.size() != refRanks.size() ||
-           !std::equal(flatRanks.begin(), flatRanks.end(), refRanks.begin()))
-        {
-            throw std::runtime_error(
-                "MADVORO_VERIFY_MISMATCH: DistributedOctTree::getIntersectingRanks flat mirror differs from reference");
-        }
-    }
-    return flatRanks;
-}
-
-template<typename T, int max_ranks_per_leaf>
 template<typename U>
 std::vector<rank_t> DistributedOctTree<T, max_ranks_per_leaf>::GetRanksOfPoint(const U &point) const
 {
@@ -1322,61 +1123,7 @@ std::vector<rank_t> DistributedOctTree<T, max_ranks_per_leaf>::GetRanksOfPoint(c
 
 template<typename T, int max_ranks_per_leaf>
 template<typename U>
-std::vector<std::pair<typename T::coord_type, typename T::coord_type>> DistributedOctTree<T, max_ranks_per_leaf>::getClosestFurthestPointsByRanksReference(const U &point) const
-{
-    const typename T::coord_type &maxVal = std::numeric_limits<typename T::coord_type>::max();
-    const typename T::coord_type &minVal = std::numeric_limits<typename T::coord_type>::lowest();
-    
-    std::pair<T, T> initialPair = std::make_pair<T, T>(T(maxVal, maxVal, maxVal), T(minVal, minVal, minVal));
-    std::vector<std::pair<typename T::coord_type, typename T::coord_type>> distances(this->size, {maxVal, minVal});
-
-    std::vector<const DistributedOctTreeNode*> nodes;
-    if(this->octTree != nullptr && this->octTree->getRoot() != nullptr)
-    {
-        nodes.reserve(this->getDepth() * CHILDREN);
-        nodes.push_back(this->octTree->getRoot());
-    }
-
-    while(!nodes.empty())
-    {
-        const DistributedOctTreeNode *node = nodes.back();
-        nodes.pop_back();
-
-        if(!node->isLeaf)
-        {
-            for(int i = 0; i < CHILDREN; i++)
-            {
-                if(node->children[i] != nullptr)
-                {
-                    nodes.push_back(node->children[i]);
-                }
-            }
-            continue;
-        }
-        // node is a value node
-        typename T::coord_type closestDist = 0, furthestDist = 0;
-        DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(node, point, closestDist, furthestDist);
-        size_t numOwners = node->value.owners.size();
-
-        for(size_t i = 0; i < numOwners; i++)
-        {
-            int owner = node->value.owners[i];
-            if(distances[owner].first > closestDist)
-            {
-                distances[owner].first = closestDist;
-            }
-            if(distances[owner].second < furthestDist)
-            {
-                distances[owner].second = furthestDist;
-            }
-        }
-    }
-    return distances;
-}
-
-template<typename T, int max_ranks_per_leaf>
-template<typename U>
-std::vector<std::pair<typename T::coord_type, typename T::coord_type>> DistributedOctTree<T, max_ranks_per_leaf>::getClosestFurthestPointsByRanksFlat(const U &point) const
+std::vector<std::pair<typename T::coord_type, typename T::coord_type>> DistributedOctTree<T, max_ranks_per_leaf>::getClosestFurthestPointsByRanks(const U &point) const
 {
     const typename T::coord_type maxVal = std::numeric_limits<typename T::coord_type>::max();
     const typename T::coord_type minVal = std::numeric_limits<typename T::coord_type>::lowest();
@@ -1401,66 +1148,6 @@ std::vector<std::pair<typename T::coord_type, typename T::coord_type>> Distribut
         }
     }
     return distances;
-}
-
-template<typename T, int max_ranks_per_leaf>
-template<typename U>
-std::vector<std::pair<typename T::coord_type, typename T::coord_type>> DistributedOctTree<T, max_ranks_per_leaf>::getClosestFurthestPointsByRanks(const U &point) const
-{
-    if(this->flatRoutingMode_ == 0)
-    {
-        return this->getClosestFurthestPointsByRanksReference(point);
-    }
-    std::vector<std::pair<typename T::coord_type, typename T::coord_type>> flatDistances =
-        this->getClosestFurthestPointsByRanksFlat(point);
-    if(this->flatRoutingMode_ == 2)
-    {
-        const std::vector<std::pair<typename T::coord_type, typename T::coord_type>> refDistances =
-            this->getClosestFurthestPointsByRanksReference(point);
-        if(flatDistances.size() != refDistances.size())
-        {
-            throw std::runtime_error(
-                "MADVORO_VERIFY_MISMATCH: DistributedOctTree::getClosestFurthestPointsByRanks size mismatch");
-        }
-        using CoordT = typename T::coord_type;
-        for(size_t i = 0; i < flatDistances.size(); ++i)
-        {
-            if(std::memcmp(&flatDistances[i].first, &refDistances[i].first, sizeof(CoordT)) != 0 ||
-               std::memcmp(&flatDistances[i].second, &refDistances[i].second, sizeof(CoordT)) != 0)
-            {
-                throw std::runtime_error(
-                    "MADVORO_VERIFY_MISMATCH: DistributedOctTree::getClosestFurthestPointsByRanks bit mismatch for owner " +
-                    std::to_string(i));
-            }
-        }
-    }
-    return flatDistances;
-}
-
-template<typename T, int max_ranks_per_leaf>
-template<typename U>
-void DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(const DistributedOctTreeNode *node, const U &point, typename T::coord_type &closestDist, typename T::coord_type &furthestDist)
-{
-    T closestPoint, furthestPoint;
-    closestPoint = node->boundingBox.closestPoint(point);
-    furthestPoint = node->boundingBox.furthestPoint(point);
-    closestDist = 0;
-    furthestDist = 0;
-    #ifdef USE_VCL_VECTORIZATION
-        Vec8d diff(closestPoint[0] - point[0], closestPoint[1] - point[1], closestPoint[2] - point[2],
-                    furthestPoint[0] - point[0], furthestPoint[1] - point[1], furthestPoint[2] - point[2],
-                    0, 0);
-        Vec8d dist = diff * diff;
-        closestDist = dist[0] + dist[1] + dist[2];
-        furthestDist = dist[3] + dist[4] + dist[5];
-    #else // USE_VCL_VECTORIZATION
-        closestDist += (closestPoint[0] - point[0]) * (closestPoint[0] - point[0]);
-        furthestDist += (furthestPoint[0] - point[0]) * (furthestPoint[0] - point[0]);
-        closestDist += (closestPoint[1] - point[1]) * (closestPoint[1] - point[1]);
-        furthestDist += (furthestPoint[1] - point[1]) * (furthestPoint[1] - point[1]);
-        closestDist += (closestPoint[2] - point[2]) * (closestPoint[2] - point[2]);
-        furthestDist += (furthestPoint[2] - point[2]) * (furthestPoint[2] - point[2]);
-    #endif // USE_VCL_VECTORIZATION
 }
 
 template<typename T, int max_ranks_per_leaf>
@@ -1556,77 +1243,34 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
     {
         return;
     }
-    if(this->flatRoutingMode_ != 0)
+    std::vector<size_t> counts(static_cast<size_t>(this->size), 0);
+    for(const FlatLeafEntry &leaf : this->flatLeaves_)
     {
-        std::vector<size_t> counts(static_cast<size_t>(this->size), 0);
-        for(const FlatLeafEntry &leaf : this->flatLeaves_)
+        const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
+        for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
         {
-            const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
-            for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
-            {
-                ++counts[static_cast<size_t>(this->flatLeafOwners_[j])];
-            }
-        }
-        std::vector<size_t> offsets(static_cast<size_t>(this->size) + 1, 0);
-        for(int r = 0; r < this->size; ++r)
-        {
-            offsets[static_cast<size_t>(r) + 1] = offsets[static_cast<size_t>(r)] + counts[static_cast<size_t>(r)];
-        }
-        std::vector<FlatLeafBox> data(offsets[static_cast<size_t>(this->size)]);
-        std::vector<size_t> cursor = offsets;
-        for(const FlatLeafEntry &leaf : this->flatLeaves_)
-        {
-            const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
-            for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
-            {
-                const size_t ownerIdx = static_cast<size_t>(this->flatLeafOwners_[j]);
-                data[cursor[ownerIdx]++] = leaf.box;
-            }
-        }
-        this->ownerLeafBoxesData_ = std::move(data);
-        this->ownerLeafBoxesOffsets_ = std::move(offsets);
-        this->indexedLeafCount = this->flatLeaves_.size();
-        if(this->flatRoutingMode_ == 1)
-        {
-            this->ownerLeavesBuilt = true;
-            return;
+            ++counts[static_cast<size_t>(this->flatLeafOwners_[j])];
         }
     }
-    // The traversal of getClosestFurthestPointsByRanks, so each owner lists exactly the leaves the dense scan
-    // charges to it.
-    std::vector<std::vector<const DistributedOctTreeNode*>> index(this->size);
-    size_t leafCount = 0;
-    std::vector<const DistributedOctTreeNode*> nodes;
-    if(this->octTree != nullptr && this->octTree->getRoot() != nullptr)
+    std::vector<size_t> offsets(static_cast<size_t>(this->size) + 1, 0);
+    for(int r = 0; r < this->size; ++r)
     {
-        nodes.reserve(this->getDepth() * CHILDREN);
-        nodes.push_back(this->octTree->getRoot());
+        offsets[static_cast<size_t>(r) + 1] = offsets[static_cast<size_t>(r)] + counts[static_cast<size_t>(r)];
     }
-    while(!nodes.empty())
+    std::vector<FlatLeafBox> data(offsets[static_cast<size_t>(this->size)]);
+    std::vector<size_t> cursor = offsets;
+    for(const FlatLeafEntry &leaf : this->flatLeaves_)
     {
-        const DistributedOctTreeNode *node = nodes.back();
-        nodes.pop_back();
-
-        if(!node->isLeaf)
+        const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
+        for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
         {
-            for(int i = 0; i < CHILDREN; i++)
-            {
-                if(node->children[i] != nullptr)
-                {
-                    nodes.push_back(node->children[i]);
-                }
-            }
-            continue;
-        }
-        ++leafCount;
-        size_t numOwners = node->value.owners.size();
-        for(size_t i = 0; i < numOwners; i++)
-        {
-            index[node->value.owners[i]].push_back(node);
+            const size_t ownerIdx = static_cast<size_t>(this->flatLeafOwners_[j]);
+            data[cursor[ownerIdx]++] = leaf.box;
         }
     }
-    this->ownerLeaves = std::move(index);
-    this->indexedLeafCount = leafCount;
+    this->ownerLeafBoxesData_ = std::move(data);
+    this->ownerLeafBoxesOffsets_ = std::move(offsets);
+    this->indexedLeafCount = this->flatLeaves_.size();
     this->ownerLeavesBuilt = true;
 }
 
@@ -1642,61 +1286,13 @@ std::pair<typename T::coord_type, typename T::coord_type> DistributedOctTree<T, 
     {
         throw std::out_of_range("DistributedOctTree::getClosestFurthestPointOfRank: owner outside the communicator");
     }
-    if(this->flatRoutingMode_ != 0)
-    {
-        const size_t begin = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner)];
-        const size_t end = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner) + 1];
-        const size_t flatCount = end - begin;
-        leavesEvaluated += flatCount;
-        for(size_t idx = begin; idx < end; ++idx)
-        {
-            typename T::coord_type closestDist = 0, furthestDist = 0;
-            DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(this->ownerLeafBoxesData_[idx], point, closestDist, furthestDist);
-            if(result.first > closestDist)
-            {
-                result.first = closestDist;
-            }
-            if(result.second < furthestDist)
-            {
-                result.second = furthestDist;
-            }
-        }
-        if(this->flatRoutingMode_ == 2)
-        {
-            const std::vector<const DistributedOctTreeNode*> &refLeaves = this->ownerLeaves[owner];
-            std::pair<typename T::coord_type, typename T::coord_type> refResult(maxVal, minVal);
-            for(const DistributedOctTreeNode *node : refLeaves)
-            {
-                typename T::coord_type closestDist = 0, furthestDist = 0;
-                DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(node, point, closestDist, furthestDist);
-                if(refResult.first > closestDist)
-                {
-                    refResult.first = closestDist;
-                }
-                if(refResult.second < furthestDist)
-                {
-                    refResult.second = furthestDist;
-                }
-            }
-            using CoordT = typename T::coord_type;
-            if(flatCount != refLeaves.size() ||
-               std::memcmp(&result.first, &refResult.first, sizeof(CoordT)) != 0 ||
-               std::memcmp(&result.second, &refResult.second, sizeof(CoordT)) != 0)
-            {
-                throw std::runtime_error(
-                    "MADVORO_VERIFY_MISMATCH: DistributedOctTree::getClosestFurthestPointOfRank flat leaf boxes differ from reference for owner " +
-                    std::to_string(owner));
-            }
-        }
-        return result;
-    }
-    const std::vector<const DistributedOctTreeNode*> &leaves = this->ownerLeaves[owner];
-    leavesEvaluated += leaves.size();
-    for(const DistributedOctTreeNode *node : leaves)
+    const size_t begin = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner)];
+    const size_t end = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner) + 1];
+    leavesEvaluated += (end - begin);
+    for(size_t idx = begin; idx < end; ++idx)
     {
         typename T::coord_type closestDist = 0, furthestDist = 0;
-        DistributedOctTree<T, max_ranks_per_leaf>::leafDistances(node, point, closestDist, furthestDist);
-        // The comparisons of getClosestFurthestPointsByRanks.
+        DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(this->ownerLeafBoxesData_[idx], point, closestDist, furthestDist);
         if(result.first > closestDist)
         {
             result.first = closestDist;
