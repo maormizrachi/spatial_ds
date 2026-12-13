@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <new>
+#include <mutex>
+#include <array>
 
 #ifdef DEBUG_MODE
 #include <iostream>
@@ -50,18 +52,26 @@ public:
             FreeSlot *next;
         };
 
+        // Nodes come from a per-thread cache of free slots, so trees can be built and
+        // destroyed from several threads at once. A thread takes free slots from one
+        // shared pool in batches and gives them back in batches (when its cache grows
+        // large, and when it exits), so slots freed by one thread are reused by others.
+        // The shared pool holds whole batches, so the lock is held for O(1) work.
+        // Blocks are never returned to the system: a node may outlive the thread that
+        // allocated it.
         class NodePool
         {
         public:
-            NodePool()
-                : free_list_(nullptr)
-            {}
+            NodePool() = default;
+
+            NodePool(const NodePool &) = delete;
+            NodePool &operator=(const NodePool &) = delete;
 
             ~NodePool()
             {
-                for(size_t i = 0; i < this->blocks_.size(); ++i)
+                if(this->free_list_ != nullptr)
                 {
-                    ::operator delete(this->blocks_[i], std::align_val_t(this->alignment_));
+                    GetSharedPool().Push(Batch{this->free_list_, this->tail_, this->count_});
                 }
             }
 
@@ -69,10 +79,14 @@ public:
             {
                 if(this->free_list_ == nullptr)
                 {
-                    this->AddBlock(size, alignment);
+                    this->Refill(size, alignment);
                 }
                 FreeSlot *slot = this->free_list_;
                 this->free_list_ = slot->next;
+                if(--this->count_ == 0)
+                {
+                    this->tail_ = nullptr;
+                }
                 return slot;
             }
 
@@ -86,45 +100,109 @@ public:
                 FreeSlot *slot = static_cast<FreeSlot*>(ptr);
                 slot->next = this->free_list_;
                 this->free_list_ = slot;
+                if(this->count_++ == 0)
+                {
+                    this->tail_ = slot;
+                }
+                if(this->count_ >= 2 * BATCH)
+                {
+                    this->GiveBack();
+                }
             }
 
         private:
-            // Nodes may be over-aligned (the bounding box holds AVX vectors), so the
-            // block and the slot stride must both honour the node alignment. Plain
-            // ::operator new only guarantees __STDCPP_DEFAULT_NEW_ALIGNMENT__, which
-            // makes the compiler's aligned vector stores fault.
-            void AddBlock(size_t slotSize, size_t alignment)
+            static constexpr size_t BATCH = 4096;
+
+            // A chain of free slots (first..last), and how many
+            struct Batch
             {
-                const size_t blockNodes = 4096;
-                const size_t stride = ((slotSize + alignment - 1) / alignment) * alignment;
-                void *block = ::operator new(stride * blockNodes, std::align_val_t(alignment));
-                try
+                FreeSlot *first;
+                FreeSlot *last;
+                size_t count = 0;
+            };
+
+            struct SharedPool
+            {
+                void Push(const Batch &batch)
                 {
-                    this->blocks_.push_back(block);
+                    const std::lock_guard<std::mutex> lock(this->mutex);
+                    this->batches.push_back(batch);
                 }
-                catch(...)
+
+                bool Pop(Batch &batch)
                 {
-                    ::operator delete(block, std::align_val_t(alignment));
-                    throw;
+                    const std::lock_guard<std::mutex> lock(this->mutex);
+                    if(this->batches.empty())
+                    {
+                        return false;
+                    }
+                    batch = this->batches.back();
+                    this->batches.pop_back();
+                    return true;
                 }
-                this->alignment_ = alignment;
-                char *cursor = static_cast<char*>(block);
-                for(size_t i = 0; i < blockNodes; ++i)
-                {
-                    FreeSlot *slot = reinterpret_cast<FreeSlot*>(cursor + i * stride);
-                    slot->next = this->free_list_;
-                    this->free_list_ = slot;
-                }
+
+                std::mutex mutex;
+                std::vector<Batch> batches;
+                std::vector<void*> blocks;
+            };
+
+            // Never destroyed: threads may give slots back during static destruction
+            static SharedPool &GetSharedPool()
+            {
+                static SharedPool *shared = new SharedPool();
+                return *shared;
             }
 
-            FreeSlot *free_list_;
-            size_t alignment_ = alignof(std::max_align_t);
-            std::vector<void*> blocks_;
+            // Takes a batch from the shared pool, or a new block
+            void Refill(size_t slotSize, size_t alignment)
+            {
+                SharedPool &shared = GetSharedPool();
+                Batch batch{nullptr, nullptr, 0};
+                if(!shared.Pop(batch))
+                {
+                    // Nodes may be over-aligned (the bounding box holds AVX vectors), so the
+                    // block and the slot stride must both honour the node alignment. Plain
+                    // ::operator new only guarantees __STDCPP_DEFAULT_NEW_ALIGNMENT__, which
+                    // makes the compiler's aligned vector stores fault.
+                    const size_t stride = ((slotSize + alignment - 1) / alignment) * alignment;
+                    char *block = static_cast<char*>(::operator new(stride * BATCH, std::align_val_t(alignment)));
+                    for(size_t i = 0; i < BATCH; ++i)
+                    {
+                        FreeSlot *slot = reinterpret_cast<FreeSlot*>(block + i * stride);
+                        slot->next = (i + 1 < BATCH)? reinterpret_cast<FreeSlot*>(block + (i + 1) * stride) : nullptr;
+                    }
+                    batch = Batch{reinterpret_cast<FreeSlot*>(block), reinterpret_cast<FreeSlot*>(block + (BATCH - 1) * stride), BATCH};
+                    const std::lock_guard<std::mutex> lock(shared.mutex);
+                    shared.blocks.push_back(block);
+                }
+                this->free_list_ = batch.first;
+                this->tail_ = batch.last;
+                this->count_ = batch.count;
+            }
+
+            // Gives all but BATCH of the cached slots to the shared pool
+            void GiveBack()
+            {
+                FreeSlot *keepLast = this->free_list_;
+                for(size_t i = 1; i < BATCH; ++i)
+                {
+                    keepLast = keepLast->next;
+                }
+                const Batch given{keepLast->next, this->tail_, this->count_ - BATCH};
+                keepLast->next = nullptr;
+                this->tail_ = keepLast;
+                this->count_ = BATCH;
+                GetSharedPool().Push(given);
+            }
+
+            FreeSlot *free_list_ = nullptr;
+            FreeSlot *tail_ = nullptr; // the last slot of free_list_
+            size_t count_ = 0;
         };
 
         static NodePool &GetNodePool()
         {
-            static NodePool pool;
+            thread_local NodePool pool;
             return pool;
         }
 
@@ -241,6 +319,10 @@ protected:
     template<typename U>
     OctTreeNode *tryInsert(const U &point, OctTreeNode *startHint = nullptr);
 
+    // tryInsert below `start` without touching the tree's counters; counts the nodes it makes
+    template<typename U>
+    void insertBelow(OctTreeNode *start, const U &point, size_t &newNodes);
+
     #ifdef DEBUG_MODE
     void printHelper(const OctTreeNode *node, int indent) const;
     #endif // DEBUG_MODE
@@ -258,7 +340,13 @@ protected:
     T ll, ur;
     size_t treeSize;
     size_t nodesNumber;
-    mutable std::vector<const OctTreeNode*> nodes_stack;
+    // The stack of a search, one per thread, so a tree can be searched from several threads at once
+    static std::vector<const OctTreeNode*> &SearchStack()
+    {
+        thread_local std::vector<const OctTreeNode*> stack;
+        stack.clear();
+        return stack;
+    }
 
 public:
     explicit OctTree(const T &ll, const T &ur): root(nullptr), treeSize(0), nodesNumber(0){this->setBounds(ll, ur);};
@@ -399,6 +487,51 @@ public:
     };
 
     inline size_t getSize() const{return this->treeSize;};
+
+    /*! \brief Inserts `points`, as inserting them one by one would (a tree does not depend
+        on the order of insertion), with the subtrees below depth `splitDepth` built at
+        once: `parallelFor(n, task)` calls task(0), ..., task(n - 1), possibly concurrently.
+        The tree must be empty and the points distinct and inside its bounds. */
+    template<typename Container, typename ParallelFor>
+    void insertParallel(const Container &points, const ParallelFor &parallelFor, int splitDepth = 3);
+
+    //! \brief clear(), with the subtrees below depth `splitDepth` deleted at once (see insertParallel)
+    template<typename ParallelFor>
+    void clearParallel(const ParallelFor &parallelFor, int splitDepth = 3)
+    {
+        std::vector<OctTreeNode*> subtrees, top;
+        std::vector<std::pair<OctTreeNode*, int>> stack;
+        if(this->getRoot() != nullptr)
+        {
+            stack.emplace_back(this->getRoot(), 0);
+        }
+        while(!stack.empty())
+        {
+            const auto [node, depth] = stack.back();
+            stack.pop_back();
+            if(node->isLeaf or depth >= splitDepth)
+            {
+                subtrees.push_back(node);
+                continue;
+            }
+            top.push_back(node);
+            for(OctTreeNode *child : node->children)
+            {
+                if(child != nullptr)
+                {
+                    stack.emplace_back(child, depth + 1);
+                }
+            }
+        }
+        parallelFor(subtrees.size(), [&](size_t t) { this->deleteSubtree(subtrees[t]); });
+        for(OctTreeNode *node : top)
+        {
+            delete node; // (its children are deleted)
+        }
+        this->setRoot(nullptr);
+        this->treeSize = 0;
+        this->nodesNumber = 0;
+    }
 
     template<typename U, typename FilterFunction = DefaultFilterFunction>
     std::vector<T> range(const Sphere<U> &sphere, size_t N = std::numeric_limits<size_t>::max(), const FilterFunction &filter = [](const T&){return true;}) const;
@@ -806,6 +939,7 @@ template<typename T>
 template<typename U, typename FilterFunction>
 std::vector<T> OctTree<T>::range(const Sphere<U> &sphere, size_t N, const FilterFunction &filter) const
 {
+    std::vector<const OctTreeNode*> &nodes_stack = SearchStack();
     std::vector<T> result;
     size_t resultSize = 0;
     const OctTreeNode *root = this->getRoot();
@@ -813,12 +947,12 @@ std::vector<T> OctTree<T>::range(const Sphere<U> &sphere, size_t N, const Filter
     {
         return result;
     }
-    this->nodes_stack.push_back(root);
+    nodes_stack.push_back(root);
 
-    while((not this->nodes_stack.empty()) and (resultSize < N))
+    while((not nodes_stack.empty()) and (resultSize < N))
     {
-        const OctTreeNode *node = this->nodes_stack.back();
-        this->nodes_stack.pop_back();
+        const OctTreeNode *node = nodes_stack.back();
+        nodes_stack.pop_back();
 
         // DO NOT CHANGE THIS LINE TO "if `node->value` is in `sphere`"
         // that is because a leaf does not necessarily have to be a point (it can be a box, as in `DistributedOctTree`)
@@ -837,13 +971,13 @@ std::vector<T> OctTree<T>::range(const Sphere<U> &sphere, size_t N, const Filter
                 const OctTreeNode *child = node->children[i];
                 if(child != nullptr && SphereBoxIntersection(child->boundingBox, sphere))
                 {
-                    this->nodes_stack.push_back(child);
+                    nodes_stack.push_back(child);
                 }
             }
         }
     }
 
-    this->nodes_stack.clear();
+    nodes_stack.clear();
 
     return result;
 }
@@ -852,6 +986,7 @@ template<typename T>
 template<typename U, typename FilterFunction>
 std::pair<T, typename T::coord_type> OctTree<T>::getClosestPointInSphere(const Sphere<U> &sphere, const T &point, const FilterFunction &filter) const
 {
+    std::vector<const OctTreeNode*> &nodes_stack = SearchStack();
     T closestPoint;
     typename T::coord_type closestDistance = std::numeric_limits<typename T::coord_type>::max();
 
@@ -860,12 +995,12 @@ std::pair<T, typename T::coord_type> OctTree<T>::getClosestPointInSphere(const S
     {
         return {closestPoint, closestDistance};
     }
-    this->nodes_stack.push_back(root);
+    nodes_stack.push_back(root);
 
-    while(not this->nodes_stack.empty())
+    while(not nodes_stack.empty())
     {
-        const OctTreeNode *node = this->nodes_stack.back();
-        this->nodes_stack.pop_back();
+        const OctTreeNode *node = nodes_stack.back();
+        nodes_stack.pop_back();
 
         if(node->isLeaf)
         {
@@ -886,7 +1021,7 @@ std::pair<T, typename T::coord_type> OctTree<T>::getClosestPointInSphere(const S
                 typename T::coord_type dist = child->boundingBox.distanceSquared(point);
                 if(dist < closestDistance && SphereBoxIntersection(child->boundingBox, sphere))
                 {
-                    this->nodes_stack.push_back(child);
+                    nodes_stack.push_back(child);
                 }
             }
         }
@@ -1164,6 +1299,223 @@ std::vector<std::pair<T, typename T::coord_type>> OctTree<T>::getKClosestPoints(
     }
     std::reverse(result.begin(), result.end());
     return result;
+}
+
+template<typename T>
+template<typename U>
+void OctTree<T>::insertBelow(OctTreeNode *start, const U &point, size_t &newNodes)
+{
+    OctTreeNode *current = start;
+    while(true)
+    {
+        // as in tryInsert: split a leaf until it and `point` are in different children
+        while(current->isLeaf)
+        {
+            if(current->value == point)
+            {
+                return;
+            }
+            current->splitNode();
+            current = current->parent;
+            ++newNodes;
+            const int childIndex = current->getChildNumberContaining(point);
+            if(current->children[childIndex] == nullptr)
+            {
+                break;
+            }
+            current = current->children[childIndex];
+        }
+        const int childIndex = current->getChildNumberContaining(point);
+        if(current->children[childIndex] == nullptr)
+        {
+            current->addLeafChild(childIndex, point);
+            ++newNodes;
+            return;
+        }
+        current = current->children[childIndex];
+    }
+}
+
+template<typename T>
+template<typename Container, typename ParallelFor>
+void OctTree<T>::insertParallel(const Container &points, const ParallelFor &parallelFor, int splitDepth)
+{
+    OctTreeNode *root = this->getRoot();
+    if(root == nullptr)
+    {
+        throw SpatialDsError("OctTree: root is null, the tree should be first configured with LL and UR");
+    }
+    if(this->treeSize != 0)
+    {
+        throw SpatialDsError("OctTree::insertParallel: the tree must be empty");
+    }
+    for(const auto &point : points)
+    {
+        if(!root->boundingBox.contains(point))
+        {
+            SpatialDsError eo("OctTree: Value is outside the bounding box of the OctTree");
+            eo.addEntry("Point", point);
+            eo.addEntry("Bounding box", root->boundingBox);
+            throw eo;
+        }
+    }
+
+    // The top `splitDepth` levels, one after another: a child with one point is a leaf
+    // and one with more is an internal node, as inserting one by one makes them. Each
+    // internal node at depth `splitDepth` is a task.
+    struct Task
+    {
+        OctTreeNode *node;
+        std::vector<size_t> points;
+        size_t newNodes = 0;
+    };
+    std::vector<Task> tasks;
+    std::vector<OctTreeNode*> topNodes; // the internal nodes made here, parents before children
+    size_t topNewNodes = 0;
+    const std::function<void(OctTreeNode*, const std::vector<size_t>&, int)> split =
+        [&](OctTreeNode *node, const std::vector<size_t> &indices, int depth)
+    {
+        std::array<std::vector<size_t>, CHILDREN> byChild;
+        for(const size_t i : indices)
+        {
+            byChild[node->getChildNumberContaining(points[i])].push_back(i);
+        }
+        for(int c = 0; c < CHILDREN; ++c)
+        {
+            if(byChild[c].empty())
+            {
+                continue;
+            }
+            ++topNewNodes;
+            if(byChild[c].size() == 1)
+            {
+                node->addLeafChild(c, points[byChild[c].front()]);
+                continue;
+            }
+            OctTreeNode *child = node->createChild(c);
+            if(depth + 1 < splitDepth)
+            {
+                topNodes.push_back(child);
+                split(child, byChild[c], depth + 1);
+            }
+            else
+            {
+                tasks.push_back(Task{child, std::move(byChild[c])});
+            }
+        }
+    };
+    std::vector<size_t> all(points.size());
+    for(size_t i = 0; i < all.size(); ++i)
+    {
+        all[i] = i;
+    }
+    split(root, all, 0);
+
+    // The subtrees, at once: a task's node is detached from its parent while it is built,
+    // so nothing above it is written, then its depths are set from its own
+    parallelFor(tasks.size(), [&](size_t t)
+    {
+        Task &task = tasks[t];
+        OctTreeNode *parent = task.node->parent;
+        const int depth = task.node->depth;
+        task.node->parent = nullptr;
+        for(const size_t i : task.points)
+        {
+            this->insertBelow(task.node, points[i], task.newNodes);
+        }
+        task.node->parent = parent;
+        task.node->depth = depth;
+        std::vector<OctTreeNode*> stack{task.node};
+        while(!stack.empty())
+        {
+            OctTreeNode *node = stack.back();
+            stack.pop_back();
+            for(OctTreeNode *child : node->children)
+            {
+                if(child != nullptr)
+                {
+                    child->depth = node->depth + 1;
+                    stack.push_back(child);
+                }
+            }
+        }
+    });
+
+    // The heights of the top levels, children before parents
+    for(auto it = topNodes.rbegin(); it != topNodes.rend(); ++it)
+    {
+        int height = 0;
+        for(const OctTreeNode *child : (*it)->children)
+        {
+            if(child != nullptr)
+            {
+                height = std::max(height, child->height + 1);
+            }
+        }
+        (*it)->height = height;
+    }
+    int rootHeight = 0;
+    for(const OctTreeNode *child : root->children)
+    {
+        if(child != nullptr)
+        {
+            rootHeight = std::max(rootHeight, child->height + 1);
+        }
+    }
+    root->height = rootHeight;
+
+    // Node ids in the order of the tasks; the counters
+    std::vector<size_t> idOffset(tasks.size() + 1, topNewNodes);
+    for(size_t t = 0; t < tasks.size(); ++t)
+    {
+        idOffset[t + 1] = idOffset[t] + tasks[t].newNodes;
+    }
+    size_t topId = 0;
+    std::vector<OctTreeNode*> stack{root};
+    while(!stack.empty())
+    {
+        OctTreeNode *node = stack.back();
+        stack.pop_back();
+        for(OctTreeNode *child : node->children)
+        {
+            if(child == nullptr)
+            {
+                continue;
+            }
+            child->id = topId++;
+            if(!child->isLeaf and child->depth < splitDepth)
+            {
+                stack.push_back(child);
+            }
+        }
+    }
+    parallelFor(tasks.size(), [&](size_t t)
+    {
+        size_t id = idOffset[t];
+        std::vector<OctTreeNode*> nodes;
+        for(OctTreeNode *child : tasks[t].node->children)
+        {
+            if(child != nullptr)
+            {
+                nodes.push_back(child);
+            }
+        }
+        while(!nodes.empty())
+        {
+            OctTreeNode *node = nodes.back();
+            nodes.pop_back();
+            node->id = id++;
+            for(OctTreeNode *child : node->children)
+            {
+                if(child != nullptr)
+                {
+                    nodes.push_back(child);
+                }
+            }
+        }
+    });
+    this->nodesNumber = idOffset.back();
+    this->treeSize = points.size();
 }
 
 #endif // _OCTTREE_HPP

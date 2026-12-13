@@ -1,11 +1,13 @@
 #ifndef DISTRIBUTED_OCTTREE_HPP
 #define DISTRIBUTED_OCTTREE_HPP
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -104,7 +106,7 @@ public:
     template<typename U>
     std::pair<typename T::coord_type, typename T::coord_type> getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
 
-    inline bool hasOwnerLeafIndex() const{return this->ownerLeavesBuilt;};
+    inline bool hasOwnerLeafIndex() const{return this->ownerLeavesBuilt.load(std::memory_order_acquire);};
 
     void buildOwnerLeafIndex() const;
 
@@ -158,7 +160,8 @@ private:
     // Per-owner leaf index of getClosestFurthestPointOfRank: contiguous flat leaf AABBs per rank. Built lazily, at most once.
     mutable std::vector<FlatLeafBox> ownerLeafBoxesData_;
     mutable std::vector<size_t> ownerLeafBoxesOffsets_;
-    mutable bool ownerLeavesBuilt = false;
+    mutable std::once_flag ownerLeavesOnce_;
+    mutable std::atomic<bool> ownerLeavesBuilt{false};
     mutable size_t indexedLeafCount = 0;
 
     // Squared distances from `point` to the closest and furthest points of a leaf's box. Never inlined, so the dense
@@ -1239,39 +1242,42 @@ void DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(const FlatLeaf
 template<typename T, int max_ranks_per_leaf>
 void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
 {
-    if(this->ownerLeavesBuilt)
+    if(this->ownerLeavesBuilt.load(std::memory_order_acquire))
     {
         return;
     }
-    std::vector<size_t> counts(static_cast<size_t>(this->size), 0);
-    for(const FlatLeafEntry &leaf : this->flatLeaves_)
+    std::call_once(this->ownerLeavesOnce_, [this]()
     {
-        const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
-        for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
+        std::vector<size_t> counts(static_cast<size_t>(this->size), 0);
+        for(const FlatLeafEntry &leaf : this->flatLeaves_)
         {
-            ++counts[static_cast<size_t>(this->flatLeafOwners_[j])];
+            const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
+            for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
+            {
+                ++counts[static_cast<size_t>(this->flatLeafOwners_[j])];
+            }
         }
-    }
-    std::vector<size_t> offsets(static_cast<size_t>(this->size) + 1, 0);
-    for(int r = 0; r < this->size; ++r)
-    {
-        offsets[static_cast<size_t>(r) + 1] = offsets[static_cast<size_t>(r)] + counts[static_cast<size_t>(r)];
-    }
-    std::vector<FlatLeafBox> data(offsets[static_cast<size_t>(this->size)]);
-    std::vector<size_t> cursor = offsets;
-    for(const FlatLeafEntry &leaf : this->flatLeaves_)
-    {
-        const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
-        for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
+        std::vector<size_t> offsets(static_cast<size_t>(this->size) + 1, 0);
+        for(int r = 0; r < this->size; ++r)
         {
-            const size_t ownerIdx = static_cast<size_t>(this->flatLeafOwners_[j]);
-            data[cursor[ownerIdx]++] = leaf.box;
+            offsets[static_cast<size_t>(r) + 1] = offsets[static_cast<size_t>(r)] + counts[static_cast<size_t>(r)];
         }
-    }
-    this->ownerLeafBoxesData_ = std::move(data);
-    this->ownerLeafBoxesOffsets_ = std::move(offsets);
-    this->indexedLeafCount = this->flatLeaves_.size();
-    this->ownerLeavesBuilt = true;
+        std::vector<FlatLeafBox> data(offsets[static_cast<size_t>(this->size)]);
+        std::vector<size_t> cursor = offsets;
+        for(const FlatLeafEntry &leaf : this->flatLeaves_)
+        {
+            const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
+            for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
+            {
+                const size_t ownerIdx = static_cast<size_t>(this->flatLeafOwners_[j]);
+                data[cursor[ownerIdx]++] = leaf.box;
+            }
+        }
+        this->ownerLeafBoxesData_ = std::move(data);
+        this->ownerLeafBoxesOffsets_ = std::move(offsets);
+        this->indexedLeafCount = this->flatLeaves_.size();
+        this->ownerLeavesBuilt.store(true, std::memory_order_release);
+    });
 }
 
 template<typename T, int max_ranks_per_leaf>
