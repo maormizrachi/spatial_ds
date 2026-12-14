@@ -18,7 +18,6 @@
 template<typename T>
 class Sphere
 #ifdef SPATIAL_DS_WITH_MPI
-    : public Serializable
 #endif // SPATIAL_DS_WITH_MPI
 {
 public:
@@ -44,7 +43,7 @@ public:
     }
 
 #ifdef SPATIAL_DS_WITH_MPI
-    size_t dump(Serializer *serializer) const override
+    size_t dump(Serializer *serializer) const
     {
         size_t bytes = 0;
         bytes += serializer->insert(this->center);
@@ -52,7 +51,7 @@ public:
         return bytes;
     }
 
-    size_t load(const Serializer *serializer, size_t byteOffset) override
+    size_t load(const Serializer *serializer, size_t byteOffset)
     {
         size_t bytes = 0;
         bytes += serializer->extract(this->center, byteOffset);

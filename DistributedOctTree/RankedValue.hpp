@@ -10,7 +10,6 @@
 
 template<typename T, int max_ranks_per_leaf, int max_directions_size>
 struct OctTreeRankedValue
-                        : public Serializable
 {
     using coord_type = typename T::coord_type;
     using Raw_type = typename is_raw_type_defined<T>::type;
@@ -82,14 +81,14 @@ struct OctTreeRankedValue
         return stream << wrapper.owners[numOwners - 1] << "]";
     }
 
-        size_t dump(Serializer *serializer) const override
+        size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->value);
             return bytes;
         }
         
-        size_t load(const Serializer *serializer, size_t byteOffset) override
+        size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytes = 0;
             bytes += serializer->extract(this->value, byteOffset);
