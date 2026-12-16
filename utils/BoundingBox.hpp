@@ -151,7 +151,14 @@ public:
     template<typename U>
     inline bool intersects(const BoundingBox<U> &other) const
     {
-        return this->contains(other.getLL()) or this->contains(other.getUR()) or other.contains(this->ll) or other.contains(this->ur);
+        for(int i = 0; i < DIM; i++)
+        {
+            if((this->ur[i] < other.ll[i]) or (other.ur[i] < this->ll[i]))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     template<typename U>
@@ -194,7 +201,7 @@ public:
             #ifdef USE_VCL_VECTORIZATION
                 if(cmp[i])
             #else // USE_VCL_VECTORIZATION
-                if(point[i] < ((this->ll[i] + this->ur[i]) * 0.5))
+                if(point[i] > ((this->ll[i] + this->ur[i]) * 0.5))
             #endif // USE_VCL_VECTORIZATION
             {
                 // that means point[i] > (this->ll[i] + this->ur[i]) / 2

@@ -897,8 +897,8 @@ typename OctTree<T>::OctTreeNode *OctTree<T>::removeLeaf(OctTreeNode *node)
     else
     {
         OctTreeNode *parent = node->parent;
-        int myIndex;
-        int numOfChildren;
+        int myIndex = -1;
+        int numOfChildren = 0;
         for(int i = 0; i < CHILDREN; i++)
         {
             if(parent->children[i] != nullptr)
@@ -908,10 +908,9 @@ typename OctTree<T>::OctTreeNode *OctTree<T>::removeLeaf(OctTreeNode *node)
             if(parent->children[i] == node)
             {
                 myIndex = i;
-                break;
             }
         }
-        if(numOfChildren == 0)
+        if(myIndex == -1 || numOfChildren == 0)
         {
             throw SpatialDsError("OctTree remove: should not reach here");
         }
