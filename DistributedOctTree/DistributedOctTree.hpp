@@ -1510,6 +1510,42 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
     std::sort(updates.begin(), updates.end());
     updates.erase(std::unique(updates.begin(), updates.end()), updates.end());
 
+    // Pre-compute total owner entries appended across all groups in `updates` and reserve ONCE
+    // with 2x geometric growth (calling exact-size reserve() inside the per-group loop disables
+    // geometric growth in libstdc++ and triggers O(U^2) reallocations across segmented builds).
+    size_t totalExtraOwners = 0;
+    for(size_t scan = 0; scan < updates.size(); )
+    {
+        const std::int32_t nodeIdx = updates[scan].first;
+        size_t scanEnd = scan + 1;
+        while(scanEnd < updates.size() && updates[scanEnd].first == nodeIdx)
+        {
+            ++scanEnd;
+        }
+        const std::int32_t leafIdx = this->flatNodeToLeaf_[static_cast<size_t>(nodeIdx)];
+        const size_t groupExtra = static_cast<size_t>(this->flatLeaves_[static_cast<size_t>(leafIdx)].ownerCount) + (scanEnd - scan);
+        if(groupExtra > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) ||
+           totalExtraOwners > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) - groupExtra)
+        {
+            throw std::overflow_error("DistributedOctTree::patchLeafOwners: flatLeafOwners_ overflow");
+        }
+        totalExtraOwners += groupExtra;
+        scan = scanEnd;
+    }
+    if(this->flatLeafOwners_.size() > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) - totalExtraOwners)
+    {
+        throw std::overflow_error("DistributedOctTree::patchLeafOwners: flatLeafOwners_ overflow");
+    }
+    const size_t neededOwners = this->flatLeafOwners_.size() + totalExtraOwners;
+    if(this->flatLeafOwners_.capacity() < neededOwners)
+    {
+        const size_t cap = this->flatLeafOwners_.capacity();
+        const size_t grown = (cap <= static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) / 2)
+            ? (cap * 2)
+            : static_cast<size_t>(std::numeric_limits<std::uint32_t>::max());
+        this->flatLeafOwners_.reserve(std::max(neededOwners, grown));
+    }
+
     size_t gBegin = 0;
     while(gBegin < updates.size())
     {
@@ -1526,14 +1562,10 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
         const size_t oldCount = static_cast<size_t>(leaf.ownerCount);
         const size_t addCount = gEnd - gBegin;
         const size_t newBegin = this->flatLeafOwners_.size();
-        if(newBegin > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) - (oldCount + addCount))
-        {
-            throw std::overflow_error("DistributedOctTree::patchLeafOwners: flatLeafOwners_ overflow");
-        }
-        this->flatLeafOwners_.reserve(newBegin + oldCount + addCount);
         for(size_t j = 0; j < oldCount; ++j)
         {
-            this->flatLeafOwners_.push_back(this->flatLeafOwners_[oldBegin + j]);
+            const int prevOwner = this->flatLeafOwners_[oldBegin + j];
+            this->flatLeafOwners_.push_back(prevOwner);
         }
         for(size_t u = gBegin; u < gEnd; ++u)
         {
