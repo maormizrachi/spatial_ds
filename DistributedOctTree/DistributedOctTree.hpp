@@ -106,6 +106,16 @@ public:
     template<typename U>
     std::pair<typename T::coord_type, typename T::coord_type> getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
 
+    // Tight lower and upper squared-distance bounds to the CLOSEST point owned by `owner`:
+    //   first  = min_{L in leaves(owner)} closestDist(point, L)
+    //   second = min_{L in leaves(owner)} furthestDist(point, L)
+    // Because every non-empty leaf L of `owner` holds >= 1 point of `owner` at squared distance <= furthestDist(point, L),
+    // `second` is a tight local upper bound even when `owner` holds spatially disjoint multi-segment Hilbert domains
+    // (whereas getClosestFurthestPointOfRank takes max_L furthestDist across the rank's entire domain).
+    // Evaluates only `owner`'s leaves via the lazy per-owner leaf index; returns {max, max} if `owner` has 0 leaves. No MPI.
+    template<typename U>
+    std::pair<typename T::coord_type, typename T::coord_type> getClosestLeafBoundsOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
+
     inline bool hasOwnerLeafIndex() const{return this->ownerLeavesBuilt.load(std::memory_order_acquire);};
 
     void buildOwnerLeafIndex() const;
@@ -1349,7 +1359,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(const FlatLeaf
         }
         for(int i = 0; i < DIM; i++)
         {
-            if(point[i] < ((box.ll[i] + box.ur[i]) * 0.5))
+            if(point[i] > ((box.ll[i] + box.ur[i]) * 0.5))
             {
                 furthestPoint[i] = box.ll[i];
             }
@@ -1734,6 +1744,36 @@ std::pair<typename T::coord_type, typename T::coord_type> DistributedOctTree<T, 
             result.first = closestDist;
         }
         if(result.second < furthestDist)
+        {
+            result.second = furthestDist;
+        }
+    }
+    return result;
+}
+
+template<typename T, int max_ranks_per_leaf>
+template<typename U>
+std::pair<typename T::coord_type, typename T::coord_type> DistributedOctTree<T, max_ranks_per_leaf>::getClosestLeafBoundsOfRank(const U &point, int owner, size_t &leavesEvaluated) const
+{
+    const typename T::coord_type maxVal = std::numeric_limits<typename T::coord_type>::max();
+    std::pair<typename T::coord_type, typename T::coord_type> result(maxVal, maxVal);
+    this->buildOwnerLeafIndex();
+    if(owner < 0 || owner >= this->size)
+    {
+        throw std::out_of_range("DistributedOctTree::getClosestLeafBoundsOfRank: owner outside the communicator");
+    }
+    const size_t begin = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner)];
+    const size_t end = this->ownerLeafBoxesOffsets_[static_cast<size_t>(owner) + 1];
+    leavesEvaluated += (end - begin);
+    for(size_t idx = begin; idx < end; ++idx)
+    {
+        typename T::coord_type closestDist = 0, furthestDist = 0;
+        DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(this->ownerLeafBoxesData_[idx], point, closestDist, furthestDist);
+        if(closestDist < result.first)
+        {
+            result.first = closestDist;
+        }
+        if(furthestDist < result.second)
         {
             result.second = furthestDist;
         }
