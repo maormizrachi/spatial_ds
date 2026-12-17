@@ -114,8 +114,54 @@ public:
     inline size_t getIndexedLeafCount() const{return this->indexedLeafCount;};
 
     // Walks flatNodes_ to find the existing leaf node index containing `point` using the exact OctTree split rule.
-    // Returns -1 if `point` lies outside the root box or hits a null octant / empty internal node.
+    // Because buildFlatMirror materializes all 8 child octants of every internal node (empty octants as isLeaf==2),
+    // any finite point inside the root box lands in a valid leaf in O(depth) direct-indexed hops without null octants.
+    // Returns -1 if `point` is NaN, lies outside the root box, or the global tree is completely empty.
     std::int32_t findContainingLeafNode(const T &point) const;
+
+    // O(1) fast-path test: returns true iff `nodeIdx` is an occupied leaf whose closed AABB contains `point` and
+    // whose owner bitmask includes `owner`.
+    inline bool leafContainsAndOwnedBy(std::int32_t nodeIdx, const T &point, int owner) const
+    {
+        if(nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= this->flatNodes_.size() ||
+           owner < 0 || owner >= this->size || this->flatMaskWords_ == 0)
+        {
+            return false;
+        }
+        const FlatNode &node = this->flatNodes_[static_cast<size_t>(nodeIdx)];
+        if(node.isLeaf != 1)
+        {
+            return false;
+        }
+        if(!(point[0] >= node.ll[0] && point[0] <= node.ur[0] &&
+             point[1] >= node.ll[1] && point[1] <= node.ur[1] &&
+             point[2] >= node.ll[2] && point[2] <= node.ur[2]))
+        {
+            return false;
+        }
+        const std::uint64_t *const mask =
+            this->flatSubtreeMasks_.data() + static_cast<size_t>(nodeIdx) * this->flatMaskWords_;
+        return (mask[static_cast<size_t>(owner) >> 6] &
+                (std::uint64_t(1) << (static_cast<unsigned>(owner) & 63u))) != 0;
+    }
+
+    // O(1) test: returns true iff `nodeIdx` is an occupied leaf whose owner bitmask includes `owner`.
+    inline bool leafOwnedBy(std::int32_t nodeIdx, int owner) const
+    {
+        if(nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= this->flatNodes_.size() ||
+           owner < 0 || owner >= this->size || this->flatMaskWords_ == 0)
+        {
+            return false;
+        }
+        if(this->flatNodes_[static_cast<size_t>(nodeIdx)].isLeaf != 1)
+        {
+            return false;
+        }
+        const std::uint64_t *const mask =
+            this->flatSubtreeMasks_.data() + static_cast<size_t>(nodeIdx) * this->flatMaskWords_;
+        return (mask[static_cast<size_t>(owner) >> 6] &
+                (std::uint64_t(1) << (static_cast<unsigned>(owner) & 63u))) != 0;
+    }
 
     // Returns the bounding box of an existing leaf node (nodeIdx from findContainingLeafNode).
     BoundingBox<T> getNodeBoundingBox(std::int32_t nodeIdx) const;
@@ -875,7 +921,10 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
     const size_t maskWords = (static_cast<size_t>(this->size) + 63u) / 64u;
     this->flatMaskWords_ = maskWords;
 
-    // BFS layout so all non-null children of each node are stored contiguously at [firstChild, firstChild + childCount).
+    // BFS layout so all 8 child octants of every non-empty internal node are stored contiguously in octant order
+    // 0..7 at [firstChild, firstChild + 8). Empty child octants are materialized in the flat mirror as empty leaves
+    // (isLeaf == 2, owners == {}, subtree mask == 0) with zero OctTreeNode heap allocations, so findContainingLeafNode
+    // never hits a null octant and getIntersectingRanks skips empty leaves in 1 branch without reading subtree masks.
     std::vector<DistributedOctTreeNode*> bfsNodes;
     bfsNodes.push_back(this->octTree->getRoot());
     this->flatNodes_.emplace_back();
@@ -884,6 +933,11 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
     for(size_t idx = 0; idx < bfsNodes.size(); ++idx)
     {
         const DistributedOctTreeNode *const octNode = bfsNodes[idx];
+        if(octNode == nullptr)
+        {
+            // Materialized empty leaf: flatNodes_[idx] was already populated when its parent expanded.
+            continue;
+        }
         const auto &boxLL = octNode->boundingBox.getLL();
         const auto &boxUR = octNode->boundingBox.getUR();
 
@@ -900,22 +954,47 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
 
         if(!octNode->isLeaf)
         {
-            const std::int32_t firstChildIdx = static_cast<std::int32_t>(bfsNodes.size());
-            std::uint8_t numChildren = 0;
+            bool hasAnyChild = false;
             for(int i = 0; i < CHILDREN; ++i)
             {
                 if(octNode->children[i] != nullptr)
                 {
-                    bfsNodes.push_back(octNode->children[i]);
-                    this->flatNodes_.emplace_back();
-                    this->flatNodeParents_.push_back(static_cast<std::int32_t>(idx));
-                    ++numChildren;
+                    hasAnyChild = true;
+                    break;
                 }
             }
-            if(numChildren > 0)
+            if(hasAnyChild)
             {
+                const std::int32_t firstChildIdx = static_cast<std::int32_t>(bfsNodes.size());
+                const typename T::coord_type midX = (boxLL[0] + boxUR[0]) / 2;
+                const typename T::coord_type midY = (boxLL[1] + boxUR[1]) / 2;
+                const typename T::coord_type midZ = (boxLL[2] + boxUR[2]) / 2;
+                for(int i = 0; i < CHILDREN; ++i)
+                {
+                    if(octNode->children[i] != nullptr)
+                    {
+                        bfsNodes.push_back(octNode->children[i]);
+                        this->flatNodes_.emplace_back();
+                    }
+                    else
+                    {
+                        bfsNodes.push_back(nullptr);
+                        FlatNode emptyLeaf{};
+                        emptyLeaf.ll[0] = ((i >> 2) & 1) ? midX : boxLL[0];
+                        emptyLeaf.ur[0] = ((i >> 2) & 1) ? boxUR[0] : midX;
+                        emptyLeaf.ll[1] = ((i >> 1) & 1) ? midY : boxLL[1];
+                        emptyLeaf.ur[1] = ((i >> 1) & 1) ? boxUR[1] : midY;
+                        emptyLeaf.ll[2] = (i & 1) ? midZ : boxLL[2];
+                        emptyLeaf.ur[2] = (i & 1) ? boxUR[2] : midZ;
+                        emptyLeaf.firstChild = -1;
+                        emptyLeaf.childCount = 0;
+                        emptyLeaf.isLeaf = static_cast<std::uint8_t>(2);
+                        this->flatNodes_.push_back(emptyLeaf);
+                    }
+                    this->flatNodeParents_.push_back(static_cast<std::int32_t>(idx));
+                }
                 flat.firstChild = firstChildIdx;
-                flat.childCount = numChildren;
+                flat.childCount = static_cast<std::uint8_t>(CHILDREN);
             }
         }
         this->flatNodes_[idx] = flat;
@@ -930,7 +1009,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
     {
         std::uint64_t *const nodeMask = this->flatSubtreeMasks_.data() + idx * maskWords;
         const FlatNode &flat = this->flatNodes_[idx];
-        if(flat.isLeaf != 0)
+        if(flat.isLeaf == 1)
         {
             DistributedOctTreeNode *const octNode = bfsNodes[idx];
             const std::uint32_t ownerBegin = static_cast<std::uint32_t>(this->flatLeafOwners_.size());
@@ -958,12 +1037,31 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildFlatMirror()
             this->flatLeaves_.push_back(leafEntry);
             this->flatLeafOctNodes_.push_back(octNode);
         }
+        else if(flat.isLeaf == 2)
+        {
+            FlatLeafEntry leafEntry{};
+            leafEntry.box.ll[0] = flat.ll[0];
+            leafEntry.box.ll[1] = flat.ll[1];
+            leafEntry.box.ll[2] = flat.ll[2];
+            leafEntry.box.ur[0] = flat.ur[0];
+            leafEntry.box.ur[1] = flat.ur[1];
+            leafEntry.box.ur[2] = flat.ur[2];
+            leafEntry.ownerBegin = static_cast<std::uint32_t>(this->flatLeafOwners_.size());
+            leafEntry.ownerCount = 0;
+            this->flatNodeToLeaf_[idx] = static_cast<std::int32_t>(this->flatLeaves_.size());
+            this->flatLeaves_.push_back(leafEntry);
+            this->flatLeafOctNodes_.push_back(nullptr);
+        }
         else if(flat.childCount > 0)
         {
             const size_t firstChild = static_cast<size_t>(flat.firstChild);
             const size_t endChild = firstChild + static_cast<size_t>(flat.childCount);
             for(size_t c = firstChild; c < endChild; ++c)
             {
+                if(this->flatNodes_[c].isLeaf == 2)
+                {
+                    continue;
+                }
                 const std::uint64_t *const childMask = this->flatSubtreeMasks_.data() + c * maskWords;
                 for(size_t w = 0; w < maskWords; ++w)
                 {
@@ -1090,12 +1188,16 @@ boost::container::flat_set<int> DistributedOctTree<T, max_ranks_per_leaf>::getIn
             const std::int32_t endChild = firstChild + static_cast<std::int32_t>(node.childCount);
             for(std::int32_t c = firstChild; c < endChild; ++c)
             {
+                const FlatNode &child = this->flatNodes_[static_cast<size_t>(c)];
+                if(child.isLeaf == 2)
+                {
+                    continue;
+                }
                 const std::uint64_t *const childMask = masksBase + static_cast<size_t>(c) * maskWords;
                 if(!hasUnseenRank(childMask))
                 {
                     continue;
                 }
-                const FlatNode &child = this->flatNodes_[static_cast<size_t>(c)];
                 if(!flatSphereBoxIntersection(child.ll, child.ur, sphere.center, radiusThreshold))
                 {
                     continue;
@@ -1158,6 +1260,10 @@ std::vector<std::pair<typename T::coord_type, typename T::coord_type>> Distribut
 
     for(const FlatLeafEntry &leaf : this->flatLeaves_)
     {
+        if(leaf.ownerCount == 0)
+        {
+            continue;
+        }
         typename T::coord_type closestDist = 0, furthestDist = 0;
         DistributedOctTree<T, max_ranks_per_leaf>::flatLeafDistances(leaf.box, point, closestDist, furthestDist);
         const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
@@ -1270,13 +1376,10 @@ std::int32_t DistributedOctTree<T, max_ranks_per_leaf>::findContainingLeafNode(c
     {
         return -1;
     }
-    const auto boxContains = [](const typename T::coord_type ll[3], const typename T::coord_type ur[3], const T &pt) -> bool
-    {
-        return pt[0] >= ll[0] && pt[0] <= ur[0] &&
-               pt[1] >= ll[1] && pt[1] <= ur[1] &&
-               pt[2] >= ll[2] && pt[2] <= ur[2];
-    };
-    if(!boxContains(this->flatNodes_[0].ll, this->flatNodes_[0].ur, point))
+    const FlatNode &root = this->flatNodes_[0];
+    if(!(point[0] >= root.ll[0] && point[0] <= root.ur[0] &&
+         point[1] >= root.ll[1] && point[1] <= root.ur[1] &&
+         point[2] >= root.ll[2] && point[2] <= root.ur[2]))
     {
         return -1;
     }
@@ -1292,41 +1395,15 @@ std::int32_t DistributedOctTree<T, max_ranks_per_leaf>::findContainingLeafNode(c
                 ? cur
                 : -1;
         }
-        if(node.childCount == 0 || node.firstChild < 0)
+        if(node.childCount != CHILDREN || node.firstChild < 0)
         {
             return -1;
         }
         const typename T::coord_type midX = (node.ll[0] + node.ur[0]) / 2;
         const typename T::coord_type midY = (node.ll[1] + node.ur[1]) / 2;
         const typename T::coord_type midZ = (node.ll[2] + node.ur[2]) / 2;
-        const bool wantX = (midX < point[0]);
-        const bool wantY = (midY < point[1]);
-        const bool wantZ = (midZ < point[2]);
-
-        std::int32_t nextNode = -1;
-        const std::int32_t firstChild = node.firstChild;
-        const std::int32_t endChild = firstChild + static_cast<std::int32_t>(node.childCount);
-        for(std::int32_t c = firstChild; c < endChild; ++c)
-        {
-            const FlatNode &child = this->flatNodes_[static_cast<size_t>(c)];
-            if(!boxContains(child.ll, child.ur, point))
-            {
-                continue;
-            }
-            const bool matchX = wantX ? (child.ll[0] == midX) : (child.ur[0] == midX);
-            const bool matchY = wantY ? (child.ll[1] == midY) : (child.ur[1] == midY);
-            const bool matchZ = wantZ ? (child.ll[2] == midZ) : (child.ur[2] == midZ);
-            if(matchX && matchY && matchZ)
-            {
-                nextNode = c;
-                break;
-            }
-        }
-        if(nextNode < 0)
-        {
-            return -1;
-        }
-        cur = nextNode;
+        const int oct = ((midX < point[0]) ? 4 : 0) | ((midY < point[1]) ? 2 : 0) | ((midZ < point[2]) ? 1 : 0);
+        cur = node.firstChild + oct;
     }
 }
 
@@ -1443,6 +1520,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
             ++gEnd;
         }
         const std::int32_t leafIdx = this->flatNodeToLeaf_[static_cast<size_t>(nodeIdx)];
+        this->flatNodes_[static_cast<size_t>(nodeIdx)].isLeaf = static_cast<std::uint8_t>(1);
         FlatLeafEntry &leaf = this->flatLeaves_[static_cast<size_t>(leafIdx)];
         const size_t oldBegin = static_cast<size_t>(leaf.ownerBegin);
         const size_t oldCount = static_cast<size_t>(leaf.ownerCount);
@@ -1465,6 +1543,47 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
                   this->flatLeafOwners_.end());
         leaf.ownerBegin = static_cast<std::uint32_t>(newBegin);
         leaf.ownerCount = static_cast<std::uint32_t>(oldCount + addCount);
+
+        // Lazily materialize matching octTree leaf if this was previously a flat-only empty octant.
+        if(static_cast<size_t>(leafIdx) < this->flatLeafOctNodes_.size() &&
+           this->flatLeafOctNodes_[static_cast<size_t>(leafIdx)] == nullptr &&
+           this->octTree != nullptr && this->octTree->getRoot() != nullptr)
+        {
+            int path[MAX_DEPTH + 2];
+            int pathLen = 0;
+            std::int32_t cur = nodeIdx;
+            while(cur > 0 && pathLen < MAX_DEPTH + 2)
+            {
+                const std::int32_t parentIdx = this->flatNodeParents_[static_cast<size_t>(cur)];
+                if(parentIdx < 0)
+                {
+                    pathLen = -1;
+                    break;
+                }
+                path[pathLen++] = static_cast<int>(cur - this->flatNodes_[static_cast<size_t>(parentIdx)].firstChild);
+                cur = parentIdx;
+            }
+            if(cur == 0 && pathLen > 0)
+            {
+                DistributedOctTreeNode *octCur = this->octTree->getRoot();
+                for(int p = pathLen - 1; p > 0 && octCur != nullptr; --p)
+                {
+                    const int oct = path[p];
+                    octCur = (oct >= 0 && oct < CHILDREN) ? octCur->children[oct] : nullptr;
+                }
+                const int leafOct = path[0];
+                if(octCur != nullptr && leafOct >= 0 && leafOct < CHILDREN)
+                {
+                    if(octCur->children[leafOct] == nullptr)
+                    {
+                        octCur->createChild(leafOct);
+                        octCur->children[leafOct]->isLeaf = true;
+                        ++this->treeSize;
+                    }
+                    this->flatLeafOctNodes_[static_cast<size_t>(leafIdx)] = octCur->children[leafOct];
+                }
+            }
+        }
 
         if(static_cast<size_t>(leafIdx) < this->flatLeafOctNodes_.size() &&
            this->flatLeafOctNodes_[static_cast<size_t>(leafIdx)] != nullptr)
@@ -1519,8 +1638,14 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
         return;
     }
     std::vector<size_t> counts(static_cast<size_t>(this->size), 0);
+    size_t nonEmptyLeaves = 0;
     for(const FlatLeafEntry &leaf : this->flatLeaves_)
     {
+        if(leaf.ownerCount == 0)
+        {
+            continue;
+        }
+        ++nonEmptyLeaves;
         const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
         for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
         {
@@ -1536,6 +1661,10 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
     std::vector<size_t> cursor = offsets;
     for(const FlatLeafEntry &leaf : this->flatLeaves_)
     {
+        if(leaf.ownerCount == 0)
+        {
+            continue;
+        }
         const size_t end = static_cast<size_t>(leaf.ownerBegin) + static_cast<size_t>(leaf.ownerCount);
         for(size_t j = static_cast<size_t>(leaf.ownerBegin); j < end; ++j)
         {
@@ -1545,7 +1674,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::buildOwnerLeafIndex() const
     }
     this->ownerLeafBoxesData_ = std::move(data);
     this->ownerLeafBoxesOffsets_ = std::move(offsets);
-    this->indexedLeafCount = this->flatLeaves_.size();
+    this->indexedLeafCount = nonEmptyLeaves;
     this->ownerLeavesBuilt.store(true, std::memory_order_release);
 }
 
