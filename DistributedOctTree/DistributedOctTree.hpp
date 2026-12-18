@@ -106,12 +106,16 @@ public:
     template<typename U>
     std::pair<typename T::coord_type, typename T::coord_type> getClosestFurthestPointOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
 
-    // Tight lower and upper squared-distance bounds to the CLOSEST point owned by `owner`:
+    // Per-leaf lower and upper squared-distance bounds to the CLOSEST point owned by `owner`:
     //   first  = min_{L in leaves(owner)} closestDist(point, L)
     //   second = min_{L in leaves(owner)} furthestDist(point, L)
-    // Because every non-empty leaf L of `owner` holds >= 1 point of `owner` at squared distance <= furthestDist(point, L),
-    // `second` is a tight local upper bound even when `owner` holds spatially disjoint multi-segment Hilbert domains
-    // (whereas getClosestFurthestPointOfRank takes max_L furthestDist across the rank's entire domain).
+    // On a freshly built tree (where every leaf carrying `owner` holds >= 1 point of `owner`), `second` is a strict
+    // local upper bound even when `owner` holds spatially disjoint multi-segment Hilbert domains (whereas
+    // getClosestFurthestPointOfRank takes max_L furthestDist across the rank's entire domain).
+    // NOTE: After lazy tree reuse with point motion, point removal, or monotonic `patchLeafOwners`, a leaf carrying
+    // `owner` may no longer hold a current point of `owner`; in that state `first` remains a valid lower bound (as
+    // long as every current point's leaf carries `owner`), whereas `second` is not a strict upper bound and callers
+    // using it for pruning must retry unpruned on 0 hits (as BigRangeAgent does).
     // Evaluates only `owner`'s leaves via the lazy per-owner leaf index; returns {max, max} if `owner` has 0 leaves. No MPI.
     template<typename U>
     std::pair<typename T::coord_type, typename T::coord_type> getClosestLeafBoundsOfRank(const U &point, int owner, size_t &leavesEvaluated) const;
@@ -1556,6 +1560,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
         this->flatLeafOwners_.reserve(std::max(neededOwners, grown));
     }
 
+    std::vector<int> path;
     size_t gBegin = 0;
     while(gBegin < updates.size())
     {
@@ -1591,24 +1596,25 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
            this->flatLeafOctNodes_[static_cast<size_t>(leafIdx)] == nullptr &&
            this->octTree != nullptr && this->octTree->getRoot() != nullptr)
         {
-            int path[MAX_DEPTH + 2];
-            int pathLen = 0;
+            path.clear();
+            bool validPath = true;
             std::int32_t cur = nodeIdx;
-            while(cur > 0 && pathLen < MAX_DEPTH + 2)
+            const size_t maxSteps = this->flatNodes_.size();
+            while(cur > 0 && path.size() < maxSteps)
             {
                 const std::int32_t parentIdx = this->flatNodeParents_[static_cast<size_t>(cur)];
-                if(parentIdx < 0)
+                if(parentIdx < 0 || static_cast<size_t>(parentIdx) >= maxSteps)
                 {
-                    pathLen = -1;
+                    validPath = false;
                     break;
                 }
-                path[pathLen++] = static_cast<int>(cur - this->flatNodes_[static_cast<size_t>(parentIdx)].firstChild);
+                path.push_back(static_cast<int>(cur - this->flatNodes_[static_cast<size_t>(parentIdx)].firstChild));
                 cur = parentIdx;
             }
-            if(cur == 0 && pathLen > 0)
+            if(validPath && cur == 0 && !path.empty())
             {
                 DistributedOctTreeNode *octCur = this->octTree->getRoot();
-                for(int p = pathLen - 1; p > 0 && octCur != nullptr; --p)
+                for(size_t p = path.size() - 1; p > 0 && octCur != nullptr; --p)
                 {
                     const int oct = path[p];
                     octCur = (oct >= 0 && oct < CHILDREN) ? octCur->children[oct] : nullptr;
@@ -1620,6 +1626,7 @@ void DistributedOctTree<T, max_ranks_per_leaf>::patchLeafOwners(const std::vecto
                     {
                         octCur->createChild(leafOct);
                         octCur->children[leafOct]->isLeaf = true;
+                        octCur->children[leafOct]->depth = octCur->depth + 1;
                         ++this->treeSize;
                     }
                     this->flatLeafOctNodes_[static_cast<size_t>(leafIdx)] = octCur->children[leafOct];
